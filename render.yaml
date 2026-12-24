@@ -1,0 +1,26 @@
+databases:
+  - name: propscribe-db
+    plan: free
+    databaseName: propscribe
+    user: propscribe
+
+services:
+  - type: web
+    name: propscribe
+    runtime: python
+    plan: free
+    buildCommand: "./build.sh"
+    startCommand: "python manage.py migrate --noinput && gunicorn core_project.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 120"
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: propscribe-db
+          property: connectionString
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DEBUG
+        value: "False"
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: PYTHON_VERSION
+        value: "3.12.8"

@@ -76,9 +76,6 @@ import openai
 import base64
 import logging
 import os
-OPENAI_API_KEY = os.getenv('OPENAI_API_KEY')
-
-
 # ── Logging setup ────────────────────────────────────────────
 # Prints timestamped logs to terminal so you can see what is happening
 logging.basicConfig(
@@ -88,8 +85,19 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ── OpenAI client ────────────────────────────────────────────
-# Created once at module level — reused for every API call
-client = openai.OpenAI(api_key=OPENAI_API_KEY)
+# Lazily initialized on first API call so builds/migrations don't crash
+# when OPENAI_API_KEY is not present at import time.
+_client = None
+
+
+def _get_client():
+    global _client
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise ValueError("OPENAI_API_KEY is not configured on the server.")
+    if _client is None:
+        _client = openai.OpenAI(api_key=api_key)
+    return _client
 
 
 def generate_listing(details: dict, language: str = "English") -> str:
@@ -120,6 +128,7 @@ def generate_listing(details: dict, language: str = "English") -> str:
     max_tok = 1500 if language in ["Hindi", "Marathi"] else 1000
 
     try:
+        client = _get_client()
         response = client.chat.completions.create(
             model="gpt-4o",
             messages=[
@@ -140,9 +149,13 @@ def generate_listing(details: dict, language: str = "English") -> str:
         logger.info("Listing generated successfully")
         return response.choices[0].message.content
 
+    except ValueError as e:
+        logger.error(str(e))
+        return f"Error: {str(e)}"
+
     except openai.AuthenticationError:
         logger.error("Authentication failed — API key is invalid")
-        return "Error: Invalid API key. Check your .env file."
+        return "Error: Invalid API key. Check your environment variables."
 
     except openai.RateLimitError:
         logger.warning("Rate limit hit")
@@ -154,7 +167,7 @@ def generate_listing(details: dict, language: str = "English") -> str:
 
     except Exception as e:
         logger.error(f"Unexpected error in generate_listing: {e}", exc_info=True)
-        return f"Unexpected error: {str(e)}"
+        return "Error: Unable to generate listing right now. Please try again."
 
 
 def describe_image(image_bytes: bytes, file_type: str = "image/jpeg") -> str:
@@ -188,6 +201,7 @@ def describe_image(image_bytes: bytes, file_type: str = "image/jpeg") -> str:
     mime = file_type if file_type.startswith("image/") else "image/jpeg"
 
     try:
+        client = _get_client()
         response = client.chat.completions.create(
             model="gpt-4o",
             messages=[{
