@@ -122,43 +122,73 @@ def _get_openai_client(api_key: str):
     return _openai_client
 
 
+def _gemini_error_summary(resp) -> str:
+    try:
+        err = (resp.json() or {}).get("error") or {}
+        msg = err.get("message") or ""
+        status = err.get("status") or ""
+        summary = f"{status}: {msg}" if status and msg else (msg or status)
+    except Exception:
+        summary = ""
+    return summary.strip()[:220]
+
+
 def _gemini_generate(api_key: str, parts: list, *, system_text: str = "", max_tokens: int = 1000, temperature: float = 0.7, timeout: int = 30) -> str:
-    model = _clean_key(os.getenv("GEMINI_MODEL")) or "gemini-flash-latest"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    configured_model = _clean_key(os.getenv("GEMINI_MODEL"))
+    models_to_try = [configured_model] if configured_model else [
+        "gemini-flash-latest",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+    ]
+
+    # Newer Gemini Flash models spend part of maxOutputTokens on thinking tokens,
+    # so give generous headroom to avoid empty outputs.
     payload = {
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
-            "maxOutputTokens": max_tokens,
+            "maxOutputTokens": max(max_tokens, 2500),
             "temperature": temperature,
         },
     }
     if system_text:
         payload["system_instruction"] = {"parts": [{"text": system_text}]}
 
-    resp = requests.post(
-        url,
-        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-        json=payload,
-        timeout=timeout,
-    )
-    if resp.status_code != 200:
+    last_error = None
+    for model in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        resp = requests.post(
+            url,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            json=payload,
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                reason = ((data.get("promptFeedback") or {}).get("blockReason")) or "no candidates"
+                raise RuntimeError(f"Gemini returned no content ({reason}).")
+            candidate = candidates[0]
+            out_parts = (candidate.get("content") or {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in out_parts if not p.get("thought")).strip()
+            if not text:
+                finish = candidate.get("finishReason") or "empty"
+                raise RuntimeError(f"Gemini returned empty text (finishReason={finish}, model={model}).")
+            return text
+
         body = resp.text[:500]
+        summary = _gemini_error_summary(resp)
         logger.error("Gemini API error %s (model=%s): %s", resp.status_code, model, body)
         if resp.status_code in (401, 403) or "API_KEY_INVALID" in body:
             raise PermissionError("Invalid API key. Check your environment variables.")
         if resp.status_code == 429:
             raise RuntimeError("RATE_LIMIT")
-        raise RuntimeError(f"Gemini HTTP {resp.status_code}")
+        last_error = f"Gemini HTTP {resp.status_code} ({model})" + (f": {summary}" if summary else "")
+        if resp.status_code == 404 and model != models_to_try[-1]:
+            continue
+        raise RuntimeError(last_error)
 
-    data = resp.json()
-    candidates = data.get("candidates") or []
-    if not candidates:
-        raise RuntimeError("Gemini returned no candidates")
-    out_parts = (candidates[0].get("content") or {}).get("parts") or []
-    text = "".join(p.get("text", "") for p in out_parts).strip()
-    if not text:
-        raise RuntimeError("Gemini returned empty text")
-    return text
+    raise RuntimeError(last_error or "Gemini request failed.")
 
 
 def generate_listing(details: dict, language: str = "English") -> str:
@@ -246,7 +276,7 @@ def generate_listing(details: dict, language: str = "English") -> str:
         if str(e) == "RATE_LIMIT":
             return "Error: API rate limit hit. Wait 60 seconds and try again."
         logger.error(f"Provider error in generate_listing: {e}", exc_info=True)
-        return "Error: Unable to generate listing right now. Please try again."
+        return f"Error: {str(e)}"
 
     except Exception as e:
         logger.error(f"Unexpected error in generate_listing: {e}", exc_info=True)
