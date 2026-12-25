@@ -72,10 +72,13 @@ def build_comparison_prompt(prop1: dict, prop2: dict) -> str:
 is the better investment. Property 1: {prop1}. Property 2: {prop2}.
 Give 3 specific reasons for your recommendation."""
 
-import openai
 import base64
 import logging
 import os
+
+import openai
+import requests
+
 # ── Logging setup ────────────────────────────────────────────
 # Prints timestamped logs to terminal so you can see what is happening
 logging.basicConfig(
@@ -84,20 +87,78 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ── OpenAI client ────────────────────────────────────────────
-# Lazily initialized on first API call so builds/migrations don't crash
-# when OPENAI_API_KEY is not present at import time.
-_client = None
+# ── Provider clients ─────────────────────────────────────────
+# Supports both OpenAI keys (sk-...) and Google AI Studio / Gemini keys
+# (GEMINI_API_KEY, or an AQ. / AIza... key stored in OPENAI_API_KEY).
+_openai_client = None
+_openai_client_key = None
 
 
-def _get_client():
-    global _client
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise ValueError("OPENAI_API_KEY is not configured on the server.")
-    if _client is None:
-        _client = openai.OpenAI(api_key=api_key)
-    return _client
+def _clean_key(val):
+    if not val:
+        return ""
+    return val.strip().strip('"').strip("'")
+
+
+def _resolve_provider():
+    gemini_key = _clean_key(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
+    if gemini_key:
+        return "gemini", gemini_key
+
+    openai_key = _clean_key(os.getenv("OPENAI_API_KEY"))
+    if openai_key:
+        if openai_key.startswith("AQ.") or openai_key.startswith("AIza"):
+            return "gemini", openai_key
+        return "openai", openai_key
+
+    return None, None
+
+
+def _get_openai_client(api_key: str):
+    global _openai_client, _openai_client_key
+    if _openai_client is None or _openai_client_key != api_key:
+        _openai_client = openai.OpenAI(api_key=api_key)
+        _openai_client_key = api_key
+    return _openai_client
+
+
+def _gemini_generate(api_key: str, parts: list, *, system_text: str = "", max_tokens: int = 1000, temperature: float = 0.7, timeout: int = 30) -> str:
+    model = _clean_key(os.getenv("GEMINI_MODEL")) or "gemini-flash-latest"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "maxOutputTokens": max_tokens,
+            "temperature": temperature,
+        },
+    }
+    if system_text:
+        payload["system_instruction"] = {"parts": [{"text": system_text}]}
+
+    resp = requests.post(
+        url,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        json=payload,
+        timeout=timeout,
+    )
+    if resp.status_code != 200:
+        body = resp.text[:500]
+        logger.error("Gemini API error %s (model=%s): %s", resp.status_code, model, body)
+        if resp.status_code in (401, 403) or "API_KEY_INVALID" in body:
+            raise PermissionError("Invalid API key. Check your environment variables.")
+        if resp.status_code == 429:
+            raise RuntimeError("RATE_LIMIT")
+        raise RuntimeError(f"Gemini HTTP {resp.status_code}")
+
+    data = resp.json()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini returned no candidates")
+    out_parts = (candidates[0].get("content") or {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in out_parts).strip()
+    if not text:
+        raise RuntimeError("Gemini returned empty text")
+    return text
 
 
 def generate_listing(details: dict, language: str = "English") -> str:
@@ -128,7 +189,23 @@ def generate_listing(details: dict, language: str = "English") -> str:
     max_tok = 1500 if language in ["Hindi", "Marathi"] else 1000
 
     try:
-        client = _get_client()
+        provider, api_key = _resolve_provider()
+        if not provider:
+            raise ValueError("No API key configured. Set GEMINI_API_KEY or OPENAI_API_KEY on the server.")
+
+        if provider == "gemini":
+            content = _gemini_generate(
+                api_key,
+                [{"text": prompt}],
+                system_text="You are a professional Indian real estate agent.",
+                max_tokens=max_tok,
+                temperature=0.7,
+                timeout=30,
+            )
+            logger.info("Listing generated successfully via Gemini")
+            return content
+
+        client = _get_openai_client(api_key)
         response = client.chat.completions.create(
             model="gpt-4o",
             messages=[
@@ -146,14 +223,14 @@ def generate_listing(details: dict, language: str = "English") -> str:
             timeout=30,  # raises APITimeoutError if OpenAI takes more than 30s
         )
 
-        logger.info("Listing generated successfully")
+        logger.info("Listing generated successfully via OpenAI")
         return response.choices[0].message.content
 
     except ValueError as e:
         logger.error(str(e))
         return f"Error: {str(e)}"
 
-    except openai.AuthenticationError:
+    except (PermissionError, openai.AuthenticationError):
         logger.error("Authentication failed — API key is invalid")
         return "Error: Invalid API key. Check your environment variables."
 
@@ -161,9 +238,15 @@ def generate_listing(details: dict, language: str = "English") -> str:
         logger.warning("Rate limit hit")
         return "Error: API rate limit hit. Wait 60 seconds and try again."
 
-    except openai.APITimeoutError:
+    except (requests.Timeout, openai.APITimeoutError):
         logger.warning("API call timed out after 30 seconds")
-        return "Error: Request timed out. OpenAI servers are slow right now. Try again in 30 seconds."
+        return "Error: Request timed out. Please try again in 30 seconds."
+
+    except RuntimeError as e:
+        if str(e) == "RATE_LIMIT":
+            return "Error: API rate limit hit. Wait 60 seconds and try again."
+        logger.error(f"Provider error in generate_listing: {e}", exc_info=True)
+        return "Error: Unable to generate listing right now. Please try again."
 
     except Exception as e:
         logger.error(f"Unexpected error in generate_listing: {e}", exc_info=True)
@@ -200,8 +283,33 @@ def describe_image(image_bytes: bytes, file_type: str = "image/jpeg") -> str:
     # Use the correct MIME type — was hardcoded as jpeg before (Bug #7 fix)
     mime = file_type if file_type.startswith("image/") else "image/jpeg"
 
+    vision_prompt = """Describe this property photo in 2-3 sentences for a real estate listing.
+Focus on: room type, flooring material, lighting quality, key features or fixtures, and overall condition.
+Be specific and factual. No exaggeration. Example style:
+'Spacious living room with vitrified tile flooring and large east-facing windows
+providing ample natural light. Features a false ceiling with recessed lighting and
+a modular TV unit with storage.'"""
+
     try:
-        client = _get_client()
+        provider, api_key = _resolve_provider()
+        if not provider:
+            return ""
+
+        if provider == "gemini":
+            description = _gemini_generate(
+                api_key,
+                [
+                    {"text": vision_prompt},
+                    {"inline_data": {"mime_type": mime, "data": image_b64}},
+                ],
+                max_tokens=150,
+                temperature=0.4,
+                timeout=20,
+            )
+            logger.info("Image described successfully via Gemini")
+            return description
+
+        client = _get_openai_client(api_key)
         response = client.chat.completions.create(
             model="gpt-4o",
             messages=[{
@@ -209,12 +317,7 @@ def describe_image(image_bytes: bytes, file_type: str = "image/jpeg") -> str:
                 "content": [
                     {
                         "type": "text",
-                        "text": """Describe this property photo in 2-3 sentences for a real estate listing.
-Focus on: room type, flooring material, lighting quality, key features or fixtures, and overall condition.
-Be specific and factual. No exaggeration. Example style:
-'Spacious living room with vitrified tile flooring and large east-facing windows
-providing ample natural light. Features a false ceiling with recessed lighting and
-a modular TV unit with storage.'"""
+                        "text": vision_prompt
                     },
                     {
                         "type": "image_url",
@@ -229,7 +332,7 @@ a modular TV unit with storage.'"""
         )
 
         description = response.choices[0].message.content
-        logger.info("Image described successfully")
+        logger.info("Image described successfully via OpenAI")
         return description
 
     except Exception as e:
