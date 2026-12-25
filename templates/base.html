@@ -63,25 +63,13 @@
         }
         #bg-video {
             position: fixed;
-            top: 50%;
-            left: 50%;
-            min-width: 100%;
-            min-height: 100%;
-            width: auto;
-            height: auto;
-            transform: translateX(-50%) translateY(-50%);
+            inset: 0;
+            width: 100%;
+            height: 100%;
             z-index: -2;
             object-fit: cover;
             pointer-events: none;
-        }
-        /* Hide Safari's built-in play button overlay on background videos */
-        video::-webkit-media-controls,
-        video::-webkit-media-controls-panel,
-        video::-webkit-media-controls-start-playback-button,
-        video::-webkit-media-controls-overlay-play-button {
-            display: none !important;
-            opacity: 0 !important;
-            -webkit-appearance: none !important;
+            user-select: none;
         }
         #bg-overlay {
             position: fixed;
@@ -173,10 +161,8 @@
     </script>
 </head>
 <body>
-    <!-- Background Video -->
-    <video autoplay muted loop playsinline preload="auto" disablepictureinpicture id="bg-video">
-        <source src="{% static 'videos/bg_video.mp4' %}" type="video/mp4">
-    </video>
+    <!-- Animated Background (WebP plays everywhere, including Safari Low Power Mode) -->
+    <img src="{% static 'videos/bg_video.webp' %}" alt="" aria-hidden="true" id="bg-video">
     <div id="bg-overlay"></div>
 
     <!-- Theme Toggle Button -->
@@ -239,29 +225,6 @@
             document.documentElement.setAttribute('data-theme', switchToTheme);
             localStorage.setItem('theme', switchToTheme);
             updateIcon(switchToTheme);
-        });
-
-        // Force video autoplay in Safari/iOS (and retry on first interaction if blocked, e.g. Low Power Mode)
-        document.addEventListener('DOMContentLoaded', function() {
-            var video = document.getElementById('bg-video');
-            if (!video) return;
-            video.defaultMuted = true;
-            video.muted = true;
-            video.playsInline = true;
-            video.setAttribute('playsinline', '');
-            video.setAttribute('muted', '');
-
-            function tryPlay() {
-                var playPromise = video.play();
-                if (playPromise !== undefined) {
-                    playPromise.catch(function() {});
-                }
-            }
-
-            tryPlay();
-            ['pointerdown', 'keydown', 'scroll', 'touchstart'].forEach(function(evt) {
-                document.addEventListener(evt, tryPlay, { once: true, passive: true });
-            });
         });
     </script>
 </body>
