@@ -48,6 +48,9 @@
             --succ: #3ECF8E;
             --err: #F87171;
         }
+        *, *::before, *::after {
+            box-sizing: border-box;
+        }
         body {
             background-color: transparent;
             color: var(--text_p);
@@ -71,19 +74,24 @@
             object-fit: cover;
             pointer-events: none;
         }
-        /* Crucial block to hide Safari's built-in large play button over videos */
-        video::-webkit-media-controls {
+        /* Hide Safari's built-in play button overlay on background videos */
+        video::-webkit-media-controls,
+        video::-webkit-media-controls-panel,
+        video::-webkit-media-controls-start-playback-button,
+        video::-webkit-media-controls-overlay-play-button {
             display: none !important;
-        }
-        video::-webkit-media-controls-start-playback-button {
-            display: none !important;
+            opacity: 0 !important;
+            -webkit-appearance: none !important;
         }
         #bg-overlay {
             position: fixed;
             inset: 0;
             z-index: -1;
             background-color: var(--bg);
-            opacity: 0.90; /* 90% opacity to let video barely show through, keeping text legible */
+            opacity: 0.65;
+        }
+        [data-theme="dark"] #bg-overlay {
+            opacity: 0.72;
         }
         .sidebar {
             width: 280px;
@@ -166,7 +174,7 @@
 </head>
 <body>
     <!-- Background Video -->
-    <video autoplay muted loop playsinline id="bg-video">
+    <video autoplay muted loop playsinline preload="auto" disablepictureinpicture id="bg-video">
         <source src="{% static 'videos/bg_video.mp4' %}" type="video/mp4">
     </video>
     <div id="bg-overlay"></div>
@@ -233,19 +241,27 @@
             updateIcon(switchToTheme);
         });
 
-        // Force video autoplay in Safari/iOS
+        // Force video autoplay in Safari/iOS (and retry on first interaction if blocked, e.g. Low Power Mode)
         document.addEventListener('DOMContentLoaded', function() {
             var video = document.getElementById('bg-video');
-            if (video) {
-                video.muted = true;
-                video.setAttribute('playsinline', '');
+            if (!video) return;
+            video.defaultMuted = true;
+            video.muted = true;
+            video.playsInline = true;
+            video.setAttribute('playsinline', '');
+            video.setAttribute('muted', '');
+
+            function tryPlay() {
                 var playPromise = video.play();
                 if (playPromise !== undefined) {
-                    playPromise.catch(function(error) {
-                        console.log("Autoplay was prevented by browser.", error);
-                    });
+                    playPromise.catch(function() {});
                 }
             }
+
+            tryPlay();
+            ['pointerdown', 'keydown', 'scroll', 'touchstart'].forEach(function(evt) {
+                document.addEventListener(evt, tryPlay, { once: true, passive: true });
+            });
         });
     </script>
 </body>
